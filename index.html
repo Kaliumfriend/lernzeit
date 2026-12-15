@@ -114,6 +114,7 @@ const weekStart = k => { const d = keyDate(k); return addDays(k, -((d.getDay() +
 const fmtMin = m => { m = Math.round(m); const h = Math.floor(m / 60), r = m % 60; return h ? (r ? `${h} h ${r} min` : `${h} h`) : `${r} min`; };
 const fmtH = m => (m / 60).toLocaleString('de-DE', { maximumFractionDigits: 1 }) + ' h';
 const fmtClock = ms => { const s = Math.max(0, Math.ceil(ms / 1000)); return pad(Math.floor(s / 60)) + ':' + pad(s % 60); };
+const shortDur = m => m < 60 ? m + ' min' : Math.floor(m / 60) + (m % 60 ? ':' + pad(m % 60) : '') + ' h';
 const hm = t => { const d = new Date(t); return pad(d.getHours()) + ':' + pad(d.getMinutes()); };
 const rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const canon = o => Array.isArray(o) ? '[' + o.map(canon).join(',') + ']' : o && typeof o === 'object' ? '{' + Object.keys(o).sort().map(k => JSON.stringify(k) + ':' + canon(o[k])).join(',') + '}' : JSON.stringify(o);
@@ -178,7 +179,8 @@ const activeSubjects = () => S.subjects.filter(s => !s.archived);
 function addSession(id, data) { if (S.deleted[id]) return; S.sessions[id] = { ...data, at: Date.now() }; }
 
 // ---------- Timer ----------
-const durOf = p => S.settings[p === 'learn' ? 'learn' : p] * 60000;
+// Lernphase: Länge des nächsten Plan-Blocks, sonst Einstellung
+const durOf = p => { const nb = p === 'learn' ? nextBlock() : null; return (nb && nb.min ? nb.min : S.settings[p === 'learn' ? 'learn' : p]) * 60000; };
 const remaining = (now = Date.now()) => S.timer.running ? Math.max(0, S.timer.endAt - now) : S.timer.left;
 function setPhase(p) { const t = S.timer; t.phase = p; t.dur = durOf(p); t.left = t.dur; t.startedAt = 0; t.running = false; t.endAt = 0; }
 function startTimer() { const t = S.timer, now = Date.now(); if (t.running) return; if (!t.startedAt) t.startedAt = now; t.endAt = now + t.left; t.running = true; unlockAudio(); commit('timer'); wake(); }
@@ -186,11 +188,12 @@ function pauseTimer() { const t = S.timer; if (!t.running) return; t.left = Math
 function finishPhase(at) {
   const t = S.timer, st = S.settings;
   if (t.phase === 'learn') {
-    addSession('t-' + t.startedAt, { sub: t.sub, topic: t.topic, act: t.act, note: t.note, start: at - t.dur, min: Math.round(t.dur / 60000) });
+    const learned = Math.round(t.dur / 60000), hadPlan = !!nextBlock();
+    addSession('t-' + t.startedAt, { sub: t.sub, topic: t.topic, act: t.act, note: t.note, start: at - t.dur, min: learned });
     markPlanDone(t.sub);
     t.cycle = (t.cycle || 0) + 1;
     setPhase(t.cycle % st.every === 0 ? 'long' : 'short');
-    if (Date.now() - at < 8000) toast(`Gespeichert: ${fmtMin(st.learn)} ${subj(t.sub).name}. Zeit für eine Pause!`);
+    if (Date.now() - at < 8000) toast(hadPlan && !nextBlock() ? `Gespeichert: ${fmtMin(learned)}. Lernplan geschafft! 🎉` : `Gespeichert: ${fmtMin(learned)} ${subj(t.sub).name}. Zeit für eine Pause!`);
   } else {
     if (t.phase === 'long') t.cycle = 0;
     setPhase('learn'); loadNextBlock();
@@ -253,25 +256,44 @@ function suggestions() {
     return { s, days, recent, total, score, top, ranked, act, why };
   }).filter(Boolean).sort((a, b) => b.score - a.score);
 }
-function makePlan(hours) {
-  const st = S.settings, sug = suggestions().slice(0, 3); if (!sug.length) return;
-  let mins = hours * 60, n = 0, c = S.timer.cycle || 0;
-  while (mins >= st.learn) { mins -= st.learn; n++; c++; mins -= (c % st.every === 0 ? st.long : st.short); }
-  n = Math.max(1, n);
+// Pause nach dem k-ten Block (k ab 1), gleiche Regel wie beim Timer
+const pauseAfter = (k, c0) => ((c0 + k) % S.settings.every === 0 ? S.settings.long : S.settings.short);
+// Teilt die Zeit in Lernblöcke: kurze Zeiten = ein Block, sonst Blöcke möglichst nah an der Pomodoro-Länge
+function splitTime(total) {
+  const st = S.settings, L = st.learn, c0 = S.timer.cycle || 0, maxLen = Math.max(L + 10, Math.round(L * 1.6));
+  const pausesFor = n => { let p = 0; for (let k = 1; k < n; k++) p += pauseAfter(k, c0); return p; };
+  let n = 1;
+  if (total > maxLen) {
+    let best = null;
+    for (let m = 2; m <= 80; m++) {
+      const len = (total - pausesFor(m)) / m; if (len < 10) break;
+      const diff = len < L ? (L - len) * 1.5 : len - L;
+      if (len <= maxLen && (!best || diff < best.diff)) best = { m, diff };
+    }
+    n = best ? best.m : Math.max(1, Math.floor(total / (L + st.short)));
+  }
+  const learnTotal = Math.max(n * 5, total - pausesFor(n)), base = Math.floor(learnTotal / n), extra = learnTotal - base * n;
+  return Array.from({ length: n }, (_, k) => ({ min: base + (k < extra ? 1 : 0), pause: k < n - 1 ? pauseAfter(k + 1, c0) : 0 }));
+}
+function makePlan(total) {
+  const sug = suggestions().slice(0, 3); if (!sug.length) return;
+  total = Math.round(total); if (!(total >= 10)) { toast('Mindestens 10 Minuten'); return; }
+  const parts = splitTime(total), n = parts.length;
   const count = sug.map(() => 0), used = sug.map(() => 0), blocks = []; let lastI = -1, streak = 0;
   for (let k = 0; k < n; k++) {
     let best = -1, bv = -1;
     sug.forEach((g, i) => { if (i === lastI && streak >= 2 && sug.length > 1) return; const v = g.score / (1 + count[i]); if (v > bv) { bv = v; best = i; } });
     const g = sug[best]; count[best]++; streak = best === lastI ? streak + 1 : 1; lastI = best;
     const tp = g.ranked.length ? g.ranked[used[best]++ % g.ranked.length].t : null;
-    blocks.push({ sub: g.s.id, topic: tp ? tp.id : '', act: g.act, done: false });
+    blocks.push({ sub: g.s.id, topic: tp ? tp.id : '', act: g.act, done: false, min: parts[k].min, pause: parts[k].pause });
   }
-  S.plan = { created: Date.now(), hours, blocks };
+  S.plan = { created: Date.now(), total, blocks };
   if (!S.timer.running && S.timer.phase === 'learn' && !S.timer.startedAt) loadNextBlock();
   commit('plan', 'timer');
 }
 function nextBlock() { return S.plan ? S.plan.blocks.find(b => !b.done) : null; }
-function loadNextBlock() { const b = nextBlock(); if (!b) return; Object.assign(S.timer, { sub: b.sub, topic: b.topic, act: b.act, note: '' }); }
+function applyBlockLen(b) { const t = S.timer; if (t.phase === 'learn' && !t.running && !t.startedAt) { t.dur = (b.min || S.settings.learn) * 60000; t.left = t.dur; } }
+function loadNextBlock() { const b = nextBlock(); if (!b) return; Object.assign(S.timer, { sub: b.sub, topic: b.topic, act: b.act, note: '' }); applyBlockLen(b); }
 function markPlanDone(sub) { if (!S.plan) return; const b = S.plan.blocks.find(b => !b.done && b.sub === sub) || nextBlock(); if (b) { b.done = true; touch('plan'); } }
 
 // ---------- Darstellung ----------
@@ -295,6 +317,7 @@ function renderTimer(fromSync) {
   <div class="card center">
     <div class="phases">${Object.keys(PH).map(p => `<button class="chip ${t.phase === p ? 'sel' : ''}" data-ph="${p}" ${t.running ? 'disabled' : ''}>${PH[p]}</button>`).join('')}</div>
     ${ringSVG()}
+    ${!t.running && !t.startedAt ? `<div class="row" style="justify-content:center;gap:6px;margin-top:6px"><button class="chip" data-adj="-5">−5 min</button><button class="chip" data-adj="5">+5 min</button></div>` : ''}
     <div class="row" style="justify-content:center;margin-top:10px">
       <button class="btn main" id="go">${t.running ? 'Pause' : t.startedAt ? 'Weiter' : 'Start'}</button>
       ${t.phase === 'learn' ? `<button class="btn" id="end" ${t.startedAt ? '' : 'disabled'}>Beenden &amp; speichern</button>` : `<button class="btn" id="skip">Pause überspringen</button>`}
@@ -303,7 +326,7 @@ function renderTimer(fromSync) {
   </div>
   <div class="card">
     <h3>Was lernst du gerade?</h3>
-    ${nb ? `<div class="hint" style="margin-bottom:10px">Bib-Plan: als Nächstes <b style="color:var(--ink)">${esc(subj(nb.sub).name)}</b>${nb.topic ? ' · ' + esc(topicName(nb.sub, nb.topic)) : ''} · ${actName(nb.act)}</div>` : ''}
+    ${nb ? `<div class="hint" style="margin-bottom:10px">Lernplan: als Nächstes <b style="color:var(--ink)">${esc(subj(nb.sub).name)}</b>${nb.topic ? ' · ' + esc(topicName(nb.sub, nb.topic)) : ''} · ${actName(nb.act)} · ${fmtMin(nb.min || S.settings.learn)}</div>` : ''}
     <label class="f">Fach</label>
     <div class="chips">${activeSubjects().map(x => `<button class="chip ${x.id === t.sub ? 'sel' : ''}" data-sub="${x.id}"><span class="dot" style="background:${x.color}"></span>${esc(x.name)}</button>`).join('')}</div>
     <label class="f">Thema</label>
@@ -316,6 +339,7 @@ function renderTimer(fromSync) {
     <div class="row between" style="margin-top:14px"><span class="mut small">Wird beim Speichern der Einheit übernommen.</span><button class="btn sm" id="manual">Zeit nachtragen</button></div>
   </div></div>`;
   el.querySelectorAll('[data-ph]').forEach(b => b.onclick = () => { setPhase(b.dataset.ph); commit('timer'); });
+  el.querySelectorAll('[data-adj]').forEach(b => b.onclick = () => { if (t.running || t.startedAt) return; const m = Math.min(240, Math.max(5, Math.round(t.dur / 60000) + +b.dataset.adj)); t.dur = m * 60000; t.left = t.dur; commit('timer'); });
   el.querySelectorAll('[data-sub]').forEach(b => b.onclick = () => { t.sub = b.dataset.sub; t.topic = ''; commit('timer'); });
   $('#go').onclick = () => t.running ? pauseTimer() : startTimer();
   if ($('#end')) $('#end').onclick = endEarly;
@@ -343,7 +367,8 @@ setInterval(() => { if (S.timer.running) tick(); }, 500);
 function renderPlan() {
   const sug = suggestions(), el = $('#v-plan'), p = S.plan, nb = nextBlock();
   let tStart = Date.now();
-  const st = S.settings;
+  const st = S.settings, pTot = p ? (p.total || (p.hours || 0) * 60) : 0, lastTot = pTot || 60;
+  const left = p ? p.blocks.filter(b => !b.done).reduce((a, b) => a + (b.min || st.learn), 0) : 0;
   el.innerHTML = `<div class="grid g2">
   <div>
     <div class="card" style="margin-bottom:14px">
@@ -360,15 +385,18 @@ function renderPlan() {
     </div></div>
   </div>
   <div class="card plan">
-    <h3>Bib-Plan</h3>
-    <p class="mut small" style="margin-top:-6px">Sag, wie lange du in der Bib bleibst. Der Plan verteilt deine Pomodoros auf die wichtigsten Fächer, abwechselnd, damit es nicht eintönig wird.</p>
-    <div class="row">${[1, 2, 3, 4, 5, 6].map(h => `<button class="btn sm" data-hours="${h}">${h} h</button>`).join('')}</div>
-    ${p ? `<h4>Plan für ${p.hours} h · ${p.blocks.filter(b => b.done).length} von ${p.blocks.length} geschafft</h4><div class="list">${p.blocks.map((b, i) => { let line = ''; if (!b.done) { const s0 = tStart; tStart += st.learn * 60000 + st.short * 60000; line = hm(s0) + '–' + hm(s0 + st.learn * 60000); } return `<div class="it ${b.done ? 'done' : ''} ${b === nb ? 'next' : ''}"><span class="dot" style="background:${subj(b.sub).color}"></span><div class="grow"><div class="ell">${b.done ? '✓ ' : ''}${esc(subj(b.sub).name)}${b.topic ? ' · ' + esc(topicName(b.sub, b.topic)) : ''}</div><div class="mut small">${actName(b.act)}${line ? ' · ca. ' + line : ''}</div></div>${b.done ? '' : `<button class="btn sm ghost" data-load="${i}">Laden</button>`}</div>`; }).join('')}</div>
+    <h3>Lernplan</h3>
+    <p class="mut small" style="margin-top:-6px">Wie viel Zeit hast du – Bib, Homeoffice oder sonst wo? Der Plan verteilt deine Lernblöcke auf die wichtigsten Fächer und passt die Timer-Länge an deine Zeit an.</p>
+    <div class="chips">${[30, 45, 60, 80, 90, 120, 180, 240, 360, 480].map(m => `<button class="chip" data-min="${m}">${shortDur(m)}</button>`).join('')}</div>
+    <label class="f">Oder genau einstellen</label>
+    <div class="row" style="flex-wrap:nowrap;align-items:center;gap:6px"><input id="pH" type="number" min="0" max="12" inputmode="numeric" value="${Math.floor(lastTot / 60)}" style="width:70px;flex:none"><span class="mut">h</span><input id="pM" type="number" min="0" max="59" step="5" inputmode="numeric" value="${lastTot % 60}" style="width:70px;flex:none"><span class="mut">min</span><button class="btn sm" id="mkPlan" style="margin-left:auto">Plan erstellen</button></div>
+    ${p ? `<h4>Plan für ${fmtMin(pTot)} · ${p.blocks.filter(b => b.done).length} von ${p.blocks.length} geschafft</h4><p class="mut small" style="margin-top:-4px">Noch ${fmtMin(left)} Lernzeit offen</p><div class="list">${p.blocks.map((b, i) => { let line = ''; const bm = b.min || st.learn; if (!b.done) { const s0 = tStart; tStart += (bm + (b.pause ?? st.short)) * 60000; line = hm(s0) + '–' + hm(s0 + bm * 60000); } return `<div class="it ${b.done ? 'done' : ''} ${b === nb ? 'next' : ''}"><span class="dot" style="background:${subj(b.sub).color}"></span><div class="grow"><div class="ell">${b.done ? '✓ ' : ''}${esc(subj(b.sub).name)}${b.topic ? ' · ' + esc(topicName(b.sub, b.topic)) : ''}</div><div class="mut small">${actName(b.act)} · ${fmtMin(bm)}${line ? ' · ca. ' + line : ''}${!b.done && b.pause ? ' · dann ' + b.pause + ' min Pause' : ''}</div></div>${b.done ? '' : `<button class="btn sm ghost" data-load="${i}">Laden</button>`}</div>`; }).join('')}</div>
       <div class="row" style="margin-top:10px"><button class="btn sm" id="clearPlan">Plan löschen</button></div>` : '<p class="mut" style="margin-top:14px">Noch kein Plan.</p>'}
   </div></div>`;
   el.querySelectorAll('[data-take]').forEach(b => b.onclick = () => { const g = sug[+b.dataset.take]; if (S.timer.running) { toast('Erst die laufende Einheit beenden'); return; } Object.assign(S.timer, { sub: g.s.id, topic: g.top ? g.top.t.id : '', act: g.act, note: '' }); if (S.timer.phase !== 'learn') setPhase('learn'); tab = 'timer'; commit('timer'); });
-  el.querySelectorAll('[data-hours]').forEach(b => b.onclick = () => makePlan(+b.dataset.hours));
-  el.querySelectorAll('[data-load]').forEach(b => b.onclick = () => { if (S.timer.running) { toast('Erst die laufende Einheit beenden'); return; } const bl = S.plan.blocks[+b.dataset.load]; Object.assign(S.timer, { sub: bl.sub, topic: bl.topic, act: bl.act, note: '' }); if (S.timer.phase !== 'learn') setPhase('learn'); tab = 'timer'; commit('timer'); });
+  el.querySelectorAll('[data-min]').forEach(b => b.onclick = () => makePlan(+b.dataset.min));
+  $('#mkPlan').onclick = () => makePlan((+$('#pH').value || 0) * 60 + (+$('#pM').value || 0));
+  el.querySelectorAll('[data-load]').forEach(b => b.onclick = () => { if (S.timer.running) { toast('Erst die laufende Einheit beenden'); return; } const bl = S.plan.blocks[+b.dataset.load]; Object.assign(S.timer, { sub: bl.sub, topic: bl.topic, act: bl.act, note: '' }); if (S.timer.phase !== 'learn') setPhase('learn'); applyBlockLen(bl); tab = 'timer'; commit('timer'); });
   if ($('#clearPlan')) $('#clearPlan').onclick = () => { S.plan = null; commit('plan'); };
 }
 

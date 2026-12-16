@@ -133,7 +133,7 @@ const PH = { learn: 'Lernen', short: 'Kurze Pause', long: 'Lange Pause' };
 const T = (...names) => names.map((name, i) => ({ id: 't' + i + name.slice(0, 3).toLowerCase().replace(/[^a-z]/g, 'x'), name, conf: 1 }));
 const DEF = () => ({
   v: 1,
-  settings: { learn: 25, short: 5, long: 15, every: 4, auto: false, sound: true, wake: true }, settingsAt: 0,
+  settings: { learn: 25, short: 5, long: 15, every: 4, auto: false, sound: true, wake: true, notify: true }, settingsAt: 0,
   subjects: [
     { id: 'mathe', name: 'Mathematik I', color: '#4f8cff', exam: '2027-01-12', weight: 2, topics: T('Vektoren', 'Arkusfunktionen', 'Wurzeln', 'Interpolation') },
     { id: 'tm', name: 'Technische Mechanik I', color: '#ff8a3d', exam: '2027-01-15', weight: 2, topics: T('Auflagerreaktionen', 'Streckenlasten', 'Wandernde Last', 'Fachwerke', 'Schnittgrößen') },
@@ -163,6 +163,7 @@ function merge(a, b) {
   for (const k of ['settings', 'subjects', 'timer', 'plan']) { const p = pick(k); o[k] = p[k] ?? d[k]; o[k + 'At'] = p[k + 'At'] || 0; }
   o.settings = { ...d.settings, ...o.settings };
   o.timer = { ...d.timer, ...o.timer };
+  o.settings = { ...d.settings, ...o.settings };
   o.deleted = { ...(a.deleted || {}), ...(b.deleted || {}) };
   o.sessions = {};
   for (const src of [a.sessions || {}, b.sessions || {}]) for (const [id, s] of Object.entries(src)) {
@@ -183,16 +184,20 @@ function addSession(id, data) { if (S.deleted[id]) return; S.sessions[id] = { ..
 const durOf = p => { const nb = p === 'learn' ? nextBlock() : null; return (nb && nb.min ? nb.min : S.settings[p === 'learn' ? 'learn' : p]) * 60000; };
 const remaining = (now = Date.now()) => S.timer.running ? Math.max(0, S.timer.endAt - now) : S.timer.left;
 function setPhase(p) { const t = S.timer; t.phase = p; t.dur = durOf(p); t.left = t.dur; t.startedAt = 0; t.running = false; t.endAt = 0; }
-function startTimer() { const t = S.timer, now = Date.now(); if (t.running) return; if (!t.startedAt) t.startedAt = now; t.endAt = now + t.left; t.running = true; unlockAudio(); commit('timer'); wake(); }
+function startTimer() { const t = S.timer, now = Date.now(); if (t.running) return; if (!t.startedAt) t.startedAt = now; t.endAt = now + t.left; t.running = true; unlockAudio(); askNotify(); commit('timer'); wake(); }
 function pauseTimer() { const t = S.timer; if (!t.running) return; t.left = Math.max(0, t.endAt - Date.now()); t.running = false; commit('timer'); wake(); }
 function finishPhase(at) {
   const t = S.timer, st = S.settings;
+  t.last = t.phase;
   if (t.phase === 'learn') {
-    const learned = Math.round(t.dur / 60000), hadPlan = !!nextBlock();
+    const learned = Math.round(t.dur / 60000), hadPlan = !!nextBlock(), extra = t.extra;
     addSession('t-' + t.startedAt, { sub: t.sub, topic: t.topic, act: t.act, note: t.note, start: at - t.dur, min: learned });
-    markPlanDone(t.sub);
-    t.cycle = (t.cycle || 0) + 1;
-    setPhase(t.cycle % st.every === 0 ? 'long' : 'short');
+    if (extra) { t.extra = false; setPhase(t.after || 'short'); }
+    else {
+      markPlanDone(t.sub);
+      t.cycle = (t.cycle || 0) + 1;
+      setPhase(t.cycle % st.every === 0 ? 'long' : 'short');
+    }
     if (Date.now() - at < 8000) toast(hadPlan && !nextBlock() ? `Gespeichert: ${fmtMin(learned)}. Lernplan geschafft! 🎉` : `Gespeichert: ${fmtMin(learned)} ${subj(t.sub).name}. Zeit für eine Pause!`);
   } else {
     if (t.phase === 'long') t.cycle = 0;
@@ -201,8 +206,9 @@ function finishPhase(at) {
   }
   if (Date.now() - at < 8000) beep();
   if (st.auto) { t.startedAt = at; t.endAt = at + t.dur; t.running = true; }
+  return at;
 }
-function advance() { let n = 0, changed = false; while (S.timer.running && Date.now() >= S.timer.endAt && n++ < 50) { finishPhase(S.timer.endAt); changed = true; } if (changed) { commit('timer'); wake(); } }
+function advance() { let n = 0, last = 0; while (S.timer.running && Date.now() >= S.timer.endAt && n++ < 50) last = finishPhase(S.timer.endAt); if (last) { commit('timer'); wake(); if (Date.now() - last < 5 * 60000) notifyEnd(); } }
 function endEarly() {
   const t = S.timer;
   if (t.phase === 'learn' && t.startedAt) {
@@ -213,6 +219,33 @@ function endEarly() {
   setPhase('learn'); commit('timer'); wake();
 }
 function skipPause() { if (S.timer.phase === 'learn') return; if (S.timer.phase === 'long') S.timer.cycle = 0; setPhase('learn'); loadNextBlock(); commit('timer'); wake(); }
+
+// ---------- Benachrichtigungen ----------
+const canNotify = () => 'Notification' in window && 'serviceWorker' in navigator;
+function askNotify() { try { if (S.settings.notify && canNotify() && Notification.permission === 'default') Notification.requestPermission().then(() => renderAll()); } catch {} }
+async function notifyEnd() {
+  try {
+    if (!S.settings.notify || !canNotify() || Notification.permission !== 'granted' || document.visibilityState === 'visible') return;
+    const t = S.timer, reg = await navigator.serviceWorker.ready, learnDone = t.last === 'learn';
+    const body = learnDone ? `${subj(t.sub).name}: Einheit gespeichert. ${t.running ? 'Pause läuft' : 'Zeit für eine Pause'} (${fmtMin(Math.round(t.dur / 60000))}).` : `Pause vorbei${t.running ? ', Lernen läuft' : ''}. Weiter mit ${subj(t.sub).name}.`;
+    const actions = [];
+    if (!t.running) actions.push({ action: 'start', title: learnDone ? 'Pause starten' : 'Weiter lernen' });
+    actions.push({ action: 'plus5', title: '+5 min' });
+    await reg.showNotification(learnDone ? 'Pomodoro geschafft 🎉' : 'Pause vorbei ⏰', { body, tag: 'lernzeit-timer', renotify: true, vibrate: [200, 100, 200, 100, 300], icon: 'icons/icon-192.png', badge: 'icons/icon-192.png', actions, data: { at: Date.now() } });
+  } catch {}
+}
+// +5 min: die gerade beendete Phase um 5 Minuten verlängern (Lernen als Extra-Einheit, ohne den Pomodoro-Zähler zu ändern)
+function plus5() {
+  const t = S.timer, now = Date.now(), last = t.last;
+  if (!last) return;
+  if (last === 'learn') { if (t.phase !== 'learn') t.after = t.phase; else if (!t.extra) return; t.phase = 'learn'; t.extra = true; }
+  else { if (t.phase === 'learn' && t.startedAt && now - t.startedAt > 60000) return; t.phase = last; }
+  t.dur = t.left = 5 * 60000; t.startedAt = now; t.endAt = now + t.dur; t.running = true;
+  commit('timer'); wake(); toast(last === 'learn' ? '+5 min weiterlernen' : '+5 min Pause');
+}
+function doAction(a) { if (a === 'start') startTimer(); else if (a === 'plus5') plus5(); }
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => { if (e.data && e.data.lzAction) { advance(); doAction(e.data.lzAction); } });
+{ const a = new URLSearchParams(location.search).get('aktion'); if (a) { history.replaceState(null, '', location.pathname); setTimeout(() => { advance(); doAction(a); }, 300); } }
 
 let ac;
 function unlockAudio() { try { if (!ac) ac = new (window.AudioContext || window.webkitAudioContext)(); if (ac.state === 'suspended') ac.resume(); } catch {} }
@@ -476,6 +509,13 @@ function sessionDialog(id) {
   dlg.showModal();
 }
 
+function notifyInfo() {
+  if (!canNotify()) return `<p class="mut small">Hier gehen keine Benachrichtigungen. Auf dem iPad: Lernzeit über Teilen → „Zum Home-Bildschirm“ installieren und von dort öffnen.</p>`;
+  const p = Notification.permission;
+  if (p === 'granted') return `<p class="mut small">Erlaubt auf diesem Gerät ✓. Läuft der Bildschirm aus oder ist die App im Hintergrund, kann die Meldung bis zu 1–2 Minuten später kommen.</p><button class="btn sm" id="ntest">Test in 5 Sekunden</button>`;
+  if (p === 'denied') return `<p class="small" style="color:var(--warn)">Blockiert. Erlauben in den Geräte-Einstellungen bei Mitteilungen → Lernzeit (bzw. Website-Einstellungen im Browser).</p>`;
+  return `<p class="mut small">Noch nicht erlaubt auf diesem Gerät.</p><button class="btn sm" id="nask">Benachrichtigungen erlauben</button>`;
+}
 function renderSettings() {
   const st = S.settings, el = $('#v-settings'), cfgOk = !!(window.FIREBASE_CONFIG && window.FIREBASE_CONFIG.apiKey);
   el.innerHTML = `<div class="grid g2"><div>
@@ -488,8 +528,9 @@ function renderSettings() {
   <div class="card" style="margin-bottom:14px"><h3>Timer</h3>
     <div class="tgrid">${[['learn', 'Lernen'], ['short', 'Kurze Pause'], ['long', 'Lange Pause'], ['every', 'Lange Pause nach']].map(([k, l]) => `<div><label class="f">${l}</label><input type="number" min="1" max="${k === 'every' ? 10 : 180}" inputmode="numeric" data-set="${k}" value="${st[k]}"></div>`).join('')}</div>
     <p class="mut small">Minuten bzw. Anzahl Pomodoros.</p>
-    ${[['auto', 'Nächste Phase automatisch starten'], ['sound', 'Ton am Ende einer Phase'], ['wake', 'Bildschirm anlassen, solange der Timer läuft']].map(([k, l]) => `<label class="row" style="margin-top:10px;flex-wrap:nowrap"><input type="checkbox" data-tog="${k}" ${st[k] ? 'checked' : ''}><span>${l}</span></label>`).join('')}
+    ${[['auto', 'Nächste Phase automatisch starten'], ['sound', 'Ton am Ende einer Phase'], ['wake', 'Bildschirm anlassen, solange der Timer läuft'], ['notify', 'Benachrichtigung am Ende einer Phase']].map(([k, l]) => `<label class="row" style="margin-top:10px;flex-wrap:nowrap"><input type="checkbox" data-tog="${k}" ${st[k] ? 'checked' : ''}><span>${l}</span></label>`).join('')}
   </div>
+  <div class="card" style="margin-bottom:14px"><h3>Benachrichtigungen</h3>${notifyInfo()}</div>
   <div class="card"><h3>Backup</h3><p class="mut small" style="margin-top:-6px">Zusätzliche Sicherung als Datei, z. B. vor dem Semesterwechsel.</p>
     <div class="row"><button class="btn" id="exp">Exportieren</button><label class="btn" style="display:inline-flex;align-items:center">Importieren<input type="file" id="imp" accept="application/json" style="display:none"></label></div></div>
   </div>
@@ -504,7 +545,9 @@ function renderSettings() {
     </div>`).join('')}
   </div></div>`;
   el.querySelectorAll('[data-set]').forEach(i => i.onchange = () => { const v = Math.max(1, Math.round(+i.value || 1)); st[i.dataset.set] = v; if (!S.timer.startedAt) setPhase(S.timer.phase); commit('settings', 'timer'); });
-  el.querySelectorAll('[data-tog]').forEach(i => i.onchange = () => { st[i.dataset.tog] = i.checked; commit('settings'); wake(); });
+  el.querySelectorAll('[data-tog]').forEach(i => i.onchange = () => { st[i.dataset.tog] = i.checked; if (i.dataset.tog === 'notify') askNotify(); commit('settings'); wake(); });
+  if ($('#nask')) $('#nask').onclick = () => Notification.requestPermission().then(() => renderSettings());
+  if ($('#ntest')) $('#ntest').onclick = () => { toast('Jetzt App verlassen oder Bildschirm sperren …'); setTimeout(async () => { try { (await navigator.serviceWorker.ready).showNotification('Test: Lernzeit ✓', { body: 'So sieht die Meldung am Ende einer Phase aus.', tag: 'lernzeit-test', vibrate: [200, 100, 200], icon: 'icons/icon-192.png' }); } catch {} }, 5000); };
   el.querySelectorAll('.subj').forEach(box => {
     const s = S.subjects.find(x => x.id === box.dataset.sid);
     box.querySelectorAll('[data-f]').forEach(i => i.onchange = () => { const f = i.dataset.f; s[f] = f === 'weight' ? +i.value : i.value; if (f === 'name' && !s.name.trim()) s.name = 'Fach'; touch('subjects'); saveLocal(); push(); });

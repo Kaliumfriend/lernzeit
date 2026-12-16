@@ -604,17 +604,42 @@ function listen() {
     const merged = merge(S, remote), changed = canon(merged) !== canon(S);
     S = merged; saveLocal(); sync.last = Date.now(); sync.status = 'on';
     if (changed) { advance(); renderAll(true); } else renderSyncPill();
-    if (canon(merged) !== canon(remote)) push();
+    if (canon(merged) !== canon(remote)) push(); else pushStatus();
   }, err => { sync.status = 'error'; sync.err = err.message; renderSyncPill(); });
 }
 let pushT;
 function push(now) {
   if (!sync.user) return; clearTimeout(pushT);
   pushT = setTimeout(async () => {
-    try { await sync.fs.setDoc(sync.fs.doc(sync.db, 'users', sync.user.uid), { json: JSON.stringify(S), at: Date.now() }); sync.last = Date.now(); sync.status = 'on'; sync.err = ''; renderSyncPill(); }
+    try { await sync.fs.setDoc(sync.fs.doc(sync.db, 'users', sync.user.uid), { json: JSON.stringify(S), at: Date.now() }); sync.last = Date.now(); sync.status = 'on'; sync.err = ''; renderSyncPill(); pushStatus(); }
     catch (e) { sync.status = 'error'; sync.err = e.message; renderSyncPill(); }
   }, now ? 0 : 800);
 }
+
+// ---------- Widget-Status ----------
+// Kleine Übersicht für das Claude-Widget (öffentlich lesbar über die WIDGET_ID, ohne Notizen und ohne Konto-Daten).
+const WIDGET_ID = window.WIDGET_ID || '';
+let statusT, statusLast = '';
+function widgetStatus() {
+  const now = Date.now(), today = dayKey(now), all = sessions(), t = S.timer;
+  const byDay = {}, pomos = {};
+  all.forEach(x => { const k = dayKey(x.start); byDay[k] = (byDay[k] || 0) + x.min; if (String(x.id).startsWith('t-')) pomos[k] = (pomos[k] || 0) + 1; });
+  let streak = 0; for (let k = byDay[today] ? today : addDays(today, -1); byDay[k]; k = addDays(k, -1)) streak++;
+  const days = Array.from({ length: 14 }, (_, i) => addDays(today, i - 13)), s = subj(t.sub), p = S.plan;
+  return { v: 1, day: today,
+    timer: { phase: t.phase, running: !!t.running, endAt: t.running ? t.endAt : 0, left: t.running ? 0 : Math.round(t.left || 0), dur: t.dur || 0, started: !!t.startedAt, cycle: t.cycle || 0, every: S.settings.every, sub: s.name, color: s.color, topic: topicName(t.sub, t.topic), act: actName(t.act) },
+    days, mins: days.map(k => byDay[k] || 0), pomos: days.map(k => pomos[k] || 0), total: all.reduce((a, x) => a + x.min, 0), streak,
+    sug: suggestions().slice(0, 6).map(g => ({ name: g.s.name, color: g.s.color, days: g.days, topic: g.top ? g.top.t.name : '', act: actName(g.act), hard: (g.s.weight || 2) === 3 })),
+    plan: p ? { total: p.blocks.length, done: p.blocks.filter(b => b.done).length } : null };
+}
+function pushStatus() {
+  if (!sync.user || !WIDGET_ID) return; clearTimeout(statusT);
+  statusT = setTimeout(async () => {
+    try { const json = JSON.stringify(widgetStatus()); if (json === statusLast) return; await sync.fs.setDoc(sync.fs.doc(sync.db, 'status', WIDGET_ID), { uid: sync.user.uid, json, at: Date.now() }); statusLast = json; }
+    catch (e) { console.warn('Widget-Status:', e.message); }
+  }, 1500);
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pushStatus(); });
 addEventListener('online', renderSyncPill); addEventListener('offline', renderSyncPill);
 
 // ---------- Start ----------

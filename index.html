@@ -234,6 +234,23 @@ async function notifyEnd() {
     await reg.showNotification(learnDone ? 'Pomodoro geschafft 🎉' : 'Pause vorbei ⏰', { body, tag: 'lernzeit-timer', renotify: true, vibrate: [200, 100, 200, 100, 300], icon: 'icons/icon-192.png', badge: 'icons/icon-192.png', actions, data: { at: Date.now() } });
   } catch {}
 }
+// Laufende Anzeige oben in den Benachrichtigungen: „Lernen bis 18:25“ bzw. „Pause bis 18:30“
+let runKey = '';
+async function syncRun() {
+  try {
+    if (!canNotify() || Notification.permission !== 'granted') return;
+    const t = S.timer, on = S.settings.notify && S.settings.live !== false && t.running && t.endAt > Date.now();
+    const key = on ? [t.phase, t.endAt, t.sub, t.topic].join('|') : '';
+    if (key === runKey) return;
+    runKey = key;
+    const reg = await navigator.serviceWorker.ready;
+    if (!on) { (await reg.getNotifications({ tag: 'lernzeit-lauf' })).forEach(n => n.close()); return; }
+    const learn = t.phase === 'learn', s = subj(t.sub), top = (s.topics || []).find(x => x.id === t.topic);
+    const title = learn ? `📚 Lernen bis ${hm(t.endAt)}` : `☕ ${PH[t.phase]} bis ${hm(t.endAt)}`;
+    const body = learn ? s.name + (top ? ' · ' + top.name : '') + ` · ${fmtMin(Math.round(t.dur / 60000))}` : `Danach weiter mit ${s.name}.`;
+    await reg.showNotification(title, { body, tag: 'lernzeit-lauf', renotify: false, silent: true, requireInteraction: true, timestamp: t.endAt, icon: 'icons/icon-192.png', badge: 'icons/icon-192.png', actions: [{ action: 'pause', title: 'Timer anhalten' }], data: { lauf: 1 } });
+  } catch {}
+}
 // +5 min: die gerade beendete Phase um 5 Minuten verlängern (Lernen als Extra-Einheit, ohne den Pomodoro-Zähler zu ändern)
 function plus5() {
   const t = S.timer, now = Date.now(), last = t.last;
@@ -243,7 +260,7 @@ function plus5() {
   t.dur = t.left = 5 * 60000; t.startedAt = now; t.endAt = now + t.dur; t.running = true;
   commit('timer'); wake(); toast(last === 'learn' ? '+5 min weiterlernen' : '+5 min Pause');
 }
-function doAction(a) { if (a === 'start') startTimer(); else if (a === 'plus5') plus5(); }
+function doAction(a) { if (a === 'start') startTimer(); else if (a === 'plus5') plus5(); else if (a === 'pause') pauseTimer(); }
 if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => { if (e.data && e.data.lzAction) { advance(); doAction(e.data.lzAction); } });
 { const a = new URLSearchParams(location.search).get('aktion'); if (a) { history.replaceState(null, '', location.pathname); setTimeout(() => { advance(); doAction(a); }, 300); } }
 
@@ -332,6 +349,7 @@ function markPlanDone(sub) { if (!S.plan) return; const b = S.plan.blocks.find(b
 // ---------- Darstellung ----------
 let tab = localStorage.getItem(KEY + '-tab') || 'timer', range = 'w';
 function renderAll(fromSync) {
+  syncRun();
   document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll('main section').forEach(s => s.classList.toggle('show', s.id === 'v-' + tab));
   if (tab === 'timer') renderTimer(fromSync);
@@ -512,7 +530,7 @@ function sessionDialog(id) {
 function notifyInfo() {
   if (!canNotify()) return `<p class="mut small">Hier gehen keine Benachrichtigungen. Auf dem iPad: Lernzeit über Teilen → „Zum Home-Bildschirm“ installieren und von dort öffnen.</p>`;
   const p = Notification.permission;
-  if (p === 'granted') return `<p class="mut small">Erlaubt auf diesem Gerät ✓. Läuft der Bildschirm aus oder ist die App im Hintergrund, kann die Meldung bis zu 1–2 Minuten später kommen.</p><button class="btn sm" id="ntest">Test in 5 Sekunden</button>`;
+  if (p === 'granted') return `<p class="mut small">Erlaubt auf diesem Gerät ✓. Wichtig: Bei gesperrtem Bildschirm friert das Handy die App ein, dann kommt die Meldung am Ende oft erst, wenn du die App wieder öffnest. Die Endzeit siehst du aber immer oben in der laufenden Anzeige.</p><button class="btn sm" id="ntest">Test in 5 Sekunden</button>`;
   if (p === 'denied') return `<p class="small" style="color:var(--warn)">Blockiert. Erlauben in den Geräte-Einstellungen bei Mitteilungen → Lernzeit (bzw. Website-Einstellungen im Browser).</p>`;
   return `<p class="mut small">Noch nicht erlaubt auf diesem Gerät.</p><button class="btn sm" id="nask">Benachrichtigungen erlauben</button>`;
 }
@@ -528,7 +546,7 @@ function renderSettings() {
   <div class="card" style="margin-bottom:14px"><h3>Timer</h3>
     <div class="tgrid">${[['learn', 'Lernen'], ['short', 'Kurze Pause'], ['long', 'Lange Pause'], ['every', 'Lange Pause nach']].map(([k, l]) => `<div><label class="f">${l}</label><input type="number" min="1" max="${k === 'every' ? 10 : 180}" inputmode="numeric" data-set="${k}" value="${st[k]}"></div>`).join('')}</div>
     <p class="mut small">Minuten bzw. Anzahl Pomodoros.</p>
-    ${[['auto', 'Nächste Phase automatisch starten'], ['sound', 'Ton am Ende einer Phase'], ['wake', 'Bildschirm anlassen, solange der Timer läuft'], ['notify', 'Benachrichtigung am Ende einer Phase']].map(([k, l]) => `<label class="row" style="margin-top:10px;flex-wrap:nowrap"><input type="checkbox" data-tog="${k}" ${st[k] ? 'checked' : ''}><span>${l}</span></label>`).join('')}
+    ${[['auto', 'Nächste Phase automatisch starten'], ['sound', 'Ton am Ende einer Phase'], ['wake', 'Bildschirm anlassen, solange der Timer läuft'], ['notify', 'Benachrichtigung am Ende einer Phase'], ['live', 'Laufenden Timer oben in den Benachrichtigungen zeigen (Lernen/Pause bis …)']].map(([k, l]) => `<label class="row" style="margin-top:10px;flex-wrap:nowrap"><input type="checkbox" data-tog="${k}" ${(k === 'live' ? st.live !== false : st[k]) ? 'checked' : ''}><span>${l}</span></label>`).join('')}
   </div>
   <div class="card" style="margin-bottom:14px"><h3>Benachrichtigungen</h3>${notifyInfo()}</div>
   <div class="card"><h3>Backup</h3><p class="mut small" style="margin-top:-6px">Zusätzliche Sicherung als Datei, z. B. vor dem Semesterwechsel.</p>
@@ -545,7 +563,7 @@ function renderSettings() {
     </div>`).join('')}
   </div></div>`;
   el.querySelectorAll('[data-set]').forEach(i => i.onchange = () => { const v = Math.max(1, Math.round(+i.value || 1)); st[i.dataset.set] = v; if (!S.timer.startedAt) setPhase(S.timer.phase); commit('settings', 'timer'); });
-  el.querySelectorAll('[data-tog]').forEach(i => i.onchange = () => { st[i.dataset.tog] = i.checked; if (i.dataset.tog === 'notify') askNotify(); commit('settings'); wake(); });
+  el.querySelectorAll('[data-tog]').forEach(i => i.onchange = () => { st[i.dataset.tog] = i.checked; if (i.dataset.tog === 'notify' || i.dataset.tog === 'live') askNotify(); commit('settings'); wake(); });
   if ($('#nask')) $('#nask').onclick = () => Notification.requestPermission().then(() => renderSettings());
   if ($('#ntest')) $('#ntest').onclick = () => { toast('Jetzt App verlassen oder Bildschirm sperren …'); setTimeout(async () => { try { (await navigator.serviceWorker.ready).showNotification('Test: Lernzeit ✓', { body: 'So sieht die Meldung am Ende einer Phase aus.', tag: 'lernzeit-test', vibrate: [200, 100, 200], icon: 'icons/icon-192.png' }); } catch {} }, 5000); };
   el.querySelectorAll('.subj').forEach(box => {

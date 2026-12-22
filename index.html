@@ -123,8 +123,9 @@ const WD = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
 const ACTS = [
   { id: 'verstehen', name: 'Grundlagen verstehen' }, { id: 'skript', name: 'Skript durcharbeiten' },
   { id: 'zusammenfassung', name: 'Zusammenfassung schreiben' }, { id: 'uebung', name: 'Übungsaufgaben rechnen' },
+  { id: 'hausaufgabe', name: 'Hausübung / Abgabe' }, { id: 'beleg', name: 'Belegarbeit / Projekt' }, { id: 'zeichnen', name: 'Skizze / Zeichnung' },
   { id: 'altklausur', name: 'Altklausur unter Zeitdruck' }, { id: 'karteikarten', name: 'Karteikarten / Trainer' },
-  { id: 'hausaufgabe', name: 'Hausaufgabe / Beleg' }, { id: 'nacharbeiten', name: 'Vorlesung nacharbeiten' },
+  { id: 'nacharbeiten', name: 'Vorlesung nacharbeiten' },
   { id: 'sonstiges', name: 'Sonstiges' }];
 const actName = id => (ACTS.find(a => a.id === id) || { name: '–' }).name;
 const CONF = { 1: 'unsicher', 2: 'geht so', 3: 'sicher' };

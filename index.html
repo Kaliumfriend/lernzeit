@@ -457,20 +457,21 @@ function renderStats() {
   const sum = f => all.filter(f).reduce((a, x) => a + x.min, 0);
   const byDay = {}; all.forEach(x => { const k = dayKey(x.start); byDay[k] = (byDay[k] || 0) + x.min; });
   let streak = 0; for (let k = byDay[today] ? today : addDays(today, -1); byDay[k]; k = addDays(k, -1)) streak++;
-  const from = range === 'w' ? addDays(today, -6) : range === 'm' ? addDays(today, -29) : '0000';
+  const from = range === 'd' ? today : range === 'w' ? addDays(today, -6) : range === 'm' ? addDays(today, -29) : '0000';
   const inR = all.filter(x => dayKey(x.start) >= from), rTot = inR.reduce((a, x) => a + x.min, 0) || 1;
   const group = key => { const m = {}; inR.forEach(x => { const k = key(x); if (k) m[k] = (m[k] || 0) + x.min; }); return Object.entries(m).sort((a, b) => b[1] - a[1]); };
   const bySub = group(x => x.sub), byAct = group(x => x.act), byTopic = group(x => x.topic ? x.sub + '|' + x.topic : '').slice(0, 10);
   const maxSub = bySub[0] ? bySub[0][1] : 1, maxAct = byAct[0] ? byAct[0][1] : 1, maxTop = byTopic[0] ? byTopic[0][1] : 1;
   const el = $('#v-stats');
+  chartW = el.clientWidth;
   el.innerHTML = `<div class="stats" style="margin-bottom:14px">
     <div class="stat"><b>${fmtMin(byDay[today] || 0)}</b><span>Heute</span></div>
     <div class="stat"><b>${fmtH(sum(x => dayKey(x.start) >= ws))}</b><span>Diese Woche</span></div>
     <div class="stat"><b>${fmtH(sum(x => dayKey(x.start) >= ms))}</b><span>Dieser Monat</span></div>
     <div class="stat"><b>${fmtH(sum(() => true))}</b><span>Gesamt</span></div>
     <div class="stat"><b>${streak} ${streak === 1 ? 'Tag' : 'Tage'}</b><span>Serie</span></div></div>
-  <div class="card" style="margin-bottom:14px"><div class="row between"><h3 style="margin:0">Verlauf</h3><div class="row">${[['w', '7 Tage'], ['m', '30 Tage'], ['a', 'Alles']].map(([k, l]) => `<button class="chip ${range === k ? 'sel' : ''}" data-range="${k}">${l}</button>`).join('')}</div></div>
-    ${chartSVG(all, today)}</div>
+  <div class="card" style="margin-bottom:14px"><div class="row between"><h3 style="margin:0">Verlauf</h3><div class="row">${[['d', 'Heute'], ['w', '7 Tage'], ['m', '30 Tage'], ['a', 'Alles']].map(([k, l]) => `<button class="chip ${range === k ? 'sel' : ''}" data-range="${k}">${l}</button>`).join('')}</div></div>
+    ${range === 'd' ? todayList(inR) : chartSVG(all, today, el.clientWidth - 34)}</div>
   <div class="grid g3">
     <div class="card"><h3>Nach Fach</h3><div class="list">${bySub.map(([id, m]) => { const s = subj(id); return `<div class="it" style="display:block"><div class="row between"><span class="row" style="gap:7px"><span class="dot" style="background:${s.color}"></span>${esc(s.name)}</span><b>${fmtMin(m)}</b></div><div class="bar" style="margin-top:6px"><i style="width:${m / maxSub * 100}%;background:${s.color}"></i></div><div class="mut small" style="margin-top:3px">${Math.round(m / rTot * 100)} %</div></div>`; }).join('') || '<p class="mut">Noch keine Lernzeit.</p>'}</div></div>
     <div class="card"><h3>Nach Tätigkeit</h3><div class="list">${byAct.map(([id, m]) => `<div class="it" style="display:block"><div class="row between"><span>${actName(id)}</span><b>${fmtMin(m)}</b></div><div class="bar" style="margin-top:6px"><i style="width:${m / maxAct * 100}%;background:var(--acc2)"></i></div></div>`).join('') || '<p class="mut">Noch keine Lernzeit.</p>'}</div></div>
@@ -483,22 +484,32 @@ function renderStats() {
   el.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => sessionDialog(b.dataset.edit));
   $('#manual2').onclick = () => sessionDialog(null);
 }
-function chartSVG(all, today) {
+// „Heute“: einzelne Einheiten mit Uhrzeit statt Balken
+function todayList(list) {
+  if (!list.length) return '<p class="mut" style="margin-bottom:0">Heute noch keine Lernzeit.</p>';
+  const tot = list.reduce((a, x) => a + x.min, 0);
+  return `<div class="mut small" style="margin-top:8px">${list.length} ${list.length === 1 ? 'Einheit' : 'Einheiten'} · ${fmtMin(tot)}</div><div class="list">${list.slice().sort((a, b) => a.start - b.start).map(x => { const s = subj(x.sub), tn = topicName(x.sub, x.topic); return `<div class="it"><span class="dot" style="background:${s.color}"></span><div class="grow"><div class="ell">${esc(s.name)}${tn ? ' · ' + esc(tn) : ''}</div><div class="mut small ell">${hm(x.start)}–${hm(x.start + x.min * 60000)} · ${actName(x.act)}${x.note ? ' · ' + esc(x.note) : ''}</div></div><b style="white-space:nowrap">${fmtMin(x.min)}</b></div>`; }).join('')}</div>`;
+}
+let chartW = 0;
+addEventListener('resize', () => { if (tab === 'stats' && $('#v-stats').clientWidth !== chartW) renderStats(); });
+function chartSVG(all, today, width) {
   let cols;
   if (range === 'a') { const w0 = weekStart(today); cols = Array.from({ length: 16 }, (_, i) => { const a = addDays(w0, -7 * (15 - i)); return { from: a, to: addDays(a, 6), label: keyDate(a).getDate() + '.' + (keyDate(a).getMonth() + 1) + '.' }; }); }
-  else { const n = range === 'w' ? 7 : 30; cols = Array.from({ length: n }, (_, i) => { const k = addDays(today, -(n - 1 - i)); const d = keyDate(k); return { from: k, to: k, label: n === 7 ? WD[d.getDay()] : (d.getDate() % 5 === 0 || i === n - 1 ? String(d.getDate()) : '') }; }); }
+  else { const n = range === 'w' ? 7 : 30; cols = Array.from({ length: n }, (_, i) => { const k = addDays(today, -(n - 1 - i)); const d = keyDate(k); return { from: k, to: k, label: n === 7 ? WD[d.getDay()] : String(d.getDate()) }; }); }
   const data = cols.map(c => { const m = {}; all.forEach(x => { const k = dayKey(x.start); if (k >= c.from && k <= c.to) m[x.sub] = (m[x.sub] || 0) + x.min; }); return m; });
   const tot = data.map(m => Object.values(m).reduce((a, b) => a + b, 0)), max = Math.max(60, ...tot);
-  const W = 700, H = 220, top = 18, base = 190, bw = W / cols.length, gap = Math.min(10, bw * .3);
+  // In echter Breite zeichnen (Schrift bleibt lesbar), rechts Platz nur für die Stunden
+  const W = Math.max(260, width || 700), H = 220, top = 18, base = 190, axis = 38, PW = W - axis, bw = PW / cols.length, gap = Math.min(10, bw * .3);
+  const every = Math.ceil((range === 'a' ? 40 : 22) / bw);
   let out = `<svg class="chart" viewBox="0 0 ${W} ${H}">`;
   const step = max > 600 ? 240 : max > 240 ? 120 : 60;
-  for (let v = step; v <= max; v += step) { const y = base - v / max * (base - top); out += `<line x1="0" x2="${W}" y1="${y}" y2="${y}" stroke="var(--line)" stroke-dasharray="3 5"/><text x="${W - 2}" y="${y - 4}" fill="var(--mut)" font-size="12" text-anchor="end">${v / 60} h</text>`; }
+  for (let v = step; v <= max; v += step) { const y = base - v / max * (base - top); out += `<line x1="0" x2="${PW}" y1="${y}" y2="${y}" stroke="var(--line)" stroke-dasharray="3 5"/><text x="${W - 2}" y="${y + 4}" fill="var(--mut)" font-size="12" text-anchor="end">${v / 60} h</text>`; }
   data.forEach((m, i) => {
     let y = base; const x = i * bw + gap / 2, w = bw - gap;
     if (!tot[i]) out += `<rect x="${x}" y="${base - 3}" width="${w}" height="3" rx="1.5" fill="var(--line)"/>`;
     S.subjects.forEach(s => { const v = m[s.id]; if (!v) return; const h = v / max * (base - top); y -= h; out += `<rect x="${x}" y="${y}" width="${w}" height="${Math.max(h - 1, 1)}" rx="3" fill="${s.color}"/>`; });
     Object.keys(m).filter(id => !S.subjects.some(s => s.id === id)).forEach(id => { const h = m[id] / max * (base - top); y -= h; out += `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#666"/>`; });
-    if (cols[i].label) out += `<text x="${x + w / 2}" y="${base + 20}" fill="${i === cols.length - 1 ? 'var(--ink)' : 'var(--mut)'}" font-size="13" text-anchor="middle">${cols[i].label}</text>`;
+    if ((cols.length - 1 - i) % every === 0) out += `<text x="${Math.max(x + w / 2, range === 'a' ? 17 : 8)}" y="${base + 20}" fill="${i === cols.length - 1 ? 'var(--ink)' : 'var(--mut)'}" font-size="13" text-anchor="middle">${cols[i].label}</text>`;
   });
   return out + '</svg>';
 }

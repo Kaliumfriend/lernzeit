@@ -1,5 +1,5 @@
 // Offline-Speicher der App. Bei einem Update die Versionsnummer erhöhen.
-const V = 'lernzeit-v8';
+const V = 'lernzeit-v9';
 const FILES = ['./', './index.html', './config.js', './manifest.webmanifest', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', e => {
